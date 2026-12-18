@@ -76,7 +76,10 @@ class Catalog(val materials: List<Material>, private val blob: ByteArray, val re
     }
 }
 
-class HistoryEntry(val time: Long, val index: Int, val uid: String, val title: String, val hex: String)
+class HistoryEntry(
+    val time: Long, val index: Int, val uid: String, val title: String, val hex: String,
+    val ams: AmsSafety = AmsSafety.UNKNOWN,
+)
 
 /** Which dumps are already on a sticker (so each spool gets its own UID), plus a write log. */
 class Store(ctx: Context) {
@@ -95,12 +98,18 @@ class Store(ctx: Context) {
         p.edit().putStringSet("used", used.map { it.toString() }.toSet()).apply()
     }
 
-    fun add(e: HistoryEntry) {
-        history = listOf(e) + history
+    fun add(e: HistoryEntry) = saveHistory(listOf(e) + history)
+
+    fun setAms(uid: String, ams: AmsSafety) = saveHistory(history.map {
+        if (it.uid == uid) HistoryEntry(it.time, it.index, it.uid, it.title, it.hex, ams) else it
+    })
+
+    private fun saveHistory(h: List<HistoryEntry>) {
+        history = h
         val a = JSONArray()
-        history.forEach {
+        h.forEach {
             a.put(JSONObject().put("t", it.time).put("i", it.index).put("u", it.uid)
-                .put("title", it.title).put("hex", it.hex))
+                .put("title", it.title).put("hex", it.hex).put("ams", it.ams.name))
         }
         p.edit().putString("history", a.toString()).apply()
     }
@@ -109,7 +118,10 @@ class Store(ctx: Context) {
         val a = JSONArray(p.getString("history", "[]"))
         List(a.length()) {
             val o = a.getJSONObject(it)
-            HistoryEntry(o.getLong("t"), o.getInt("i"), o.getString("u"), o.getString("title"), o.getString("hex"))
+            HistoryEntry(
+                o.getLong("t"), o.getInt("i"), o.getString("u"), o.getString("title"), o.getString("hex"),
+                runCatching { AmsSafety.valueOf(o.optString("ams")) }.getOrDefault(AmsSafety.UNKNOWN),
+            )
         }
     }.getOrDefault(emptyList())
 }

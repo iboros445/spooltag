@@ -24,7 +24,7 @@ sealed interface Phase {
     data object Wait : Phase
     data object Working : Phase
     data class Retap(val uid: String) : Phase
-    data object Done : Phase
+    data class Done(val ams: AmsSafety) : Phase
     data class Failed(val msg: String, val retry: Boolean) : Phase
 }
 
@@ -33,12 +33,20 @@ class WriteSession(val ref: DumpRef) {
     var progress by mutableFloatStateOf(0f)
 }
 
+sealed interface Probe {
+    val ref: DumpRef
+    data class Armed(override val ref: DumpRef) : Probe
+    data class Running(override val ref: DumpRef) : Probe
+    data class Result(override val ref: DumpRef, val ams: AmsSafety) : Probe
+}
+
 enum class NfcStatus { OK, MISSING, OFF, NO_MIFARE }
 
 class AppState {
     var screen by mutableStateOf<Screen>(Screen.Home)
     var tab by mutableStateOf(0)
     var identified by mutableStateOf<Identified?>(null)
+    var probe by mutableStateOf<Probe?>(null)
     var nfc by mutableStateOf(NfcStatus.OK)
 
     fun back() {
@@ -54,6 +62,7 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
     lateinit var store: Store
     val app = AppState()
     private var adapter: NfcAdapter? = null
+    @Volatile private var lastTag: Tag? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,6 +107,31 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
 
     private fun ui(block: () -> Unit) = runOnUiThread(block)
 
+    /** Test the sticker that was just identified; if the phone has moved off it, wait for the next tap. */
+    fun startAmsTest(ref: DumpRef) {
+        app.identified = null
+        app.probe = Probe.Running(ref)
+        val t = lastTag
+        Thread {
+            val r = t?.let { TagWriter.amsTest(it, catalog.dump(ref.index)) }
+            ui { app.probe = if (r == null) Probe.Armed(ref) else Probe.Result(ref, r) }
+            if (r != null) {
+                ui { store.setAms(ref.uid, r) }
+                buzz(r != AmsSafety.VULNERABLE)
+            }
+        }.start()
+    }
+
+    private fun runArmedTest(tag: Tag, ref: DumpRef) {
+        ui { app.probe = Probe.Running(ref) }
+        val r = TagWriter.amsTest(tag, catalog.dump(ref.index))
+        ui {
+            app.probe = if (r == null) Probe.Armed(ref) else Probe.Result(ref, r)
+            if (r != null) store.setAms(ref.uid, r)
+        }
+        buzz(r != null && r != AmsSafety.VULNERABLE)
+    }
+
     private fun buzz(ok: Boolean) = ui {
         val c = if (Build.VERSION.SDK_INT >= 30) {
             if (ok) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.REJECT
@@ -107,6 +141,15 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
 
     /** Runs on the NFC binder thread; blocking tag I/O is fine here. */
     override fun onTagDiscovered(tag: Tag) {
+        lastTag = tag
+        val armed = app.probe as? Probe.Armed
+        if (armed != null) {
+            if (tag.id.hex() == armed.ref.uid) {
+                runArmedTest(tag, armed.ref)
+                return
+            }
+            ui { app.probe = null }  // a different sticker: just identify it
+        }
         val ws = (app.screen as? Screen.Write)?.session
         val p = ws?.phase
         if (ws != null && p !is Phase.Done && !(p is Phase.Failed && !p.retry)) {
@@ -115,20 +158,20 @@ class MainActivity : ComponentActivity(), NfcAdapter.ReaderCallback {
             ui {
                 when (out) {
                     is Outcome.NeedRetap -> { ws.phase = Phase.Retap(out.uid) }
-                    Outcome.Done -> {
+                    is Outcome.Done -> {
                         store.setUsed(ws.ref.index, true)
                         store.add(
                             HistoryEntry(
                                 System.currentTimeMillis(), ws.ref.index, ws.ref.uid,
-                                "${ws.ref.color.title} #${ws.ref.n}", ws.ref.color.hex.first(),
+                                "${ws.ref.color.title} #${ws.ref.n}", ws.ref.color.hex.first(), out.ams,
                             )
                         )
-                        ws.phase = Phase.Done
+                        ws.phase = Phase.Done(out.ams)
                     }
                     is Outcome.Error -> { ws.phase = Phase.Failed(out.msg, out.retry) }
                 }
             }
-            buzz(out !is Outcome.Error)
+            buzz(out is Outcome.Done && out.ams != AmsSafety.VULNERABLE || out is Outcome.NeedRetap)
             return
         }
         val r = TagWriter.identify(tag, catalog)

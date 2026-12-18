@@ -79,6 +79,7 @@ fun AppUi(a: MainActivity) {
         is Screen.Write -> WriteScreen(a, s.session)
     }
     st.identified?.let { IdentifyDialog(a, it) }
+    st.probe?.let { ProbeDialog(a, it) }
 }
 
 // ---------------------------------------------------------------- shared bits
@@ -229,6 +230,11 @@ private fun HistoryTab(a: MainActivity) {
                         Text(e.title, style = MaterialTheme.typography.bodyLarge)
                         Mono("UID ${e.uid} · ${fmt.format(Date(e.time))}")
                     }
+                    when (e.ams) {
+                        AmsSafety.SAFE -> Text("עמיד ל-AMS", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+                        AmsSafety.VULNERABLE -> Text("AMS יהרוס", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                        AmsSafety.UNKNOWN -> {}
+                    }
                 }
             }
         }
@@ -351,10 +357,20 @@ private fun WriteScreen(a: MainActivity, ws: WriteSession) {
                     "הרם את הטלפון מהמדבקה והצמד שוב",
                     "ה-UID עודכן ל-${p.uid}. שלב 2 מתוך 2: כתיבת הנתונים ונעילה.",
                 )
-                Phase.Done -> {
-                    Icon(Icons.Filled.CheckCircle, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(12.dp))
-                    Step("המדבקה מוכנה", "הדבק אותה על הגליל, קרוב למרכז, והכנס ל-AMS.")
+                is Phase.Done -> {
+                    if (p.ams == AmsSafety.VULNERABLE) {
+                        Icon(Icons.Filled.Warning, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.height(12.dp))
+                        Step("נצרבה, אבל ה-AMS יהרוס אותה", AMS_VULNERABLE)
+                    } else {
+                        Icon(Icons.Filled.CheckCircle, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.height(12.dp))
+                        Step(
+                            "המדבקה מוכנה",
+                            "הדבק אותה על הגליל, קרוב למרכז, והכנס ל-AMS.\n\n" +
+                                if (p.ams == AmsSafety.SAFE) AMS_SAFE else AMS_UNKNOWN,
+                        )
+                    }
                     Spacer(Modifier.height(24.dp))
                     val next = ref.color.dumps.firstOrNull { it.index !in a.store.used }
                     if (next != null) Button(onClick = { a.startWrite(next) }, Modifier.fillMaxWidth()) {
@@ -424,9 +440,59 @@ private fun IdentifyDialog(a: MainActivity, r: Identified) {
             }
         },
         confirmButton = {
-            if (r.kind == TagKind.PARTIAL && r.ref != null) TextButton(onClick = { a.startWrite(r.ref) }) { Text("המשך צריבה") }
-            else TextButton(onClick = close) { Text("סגור") }
+            when {
+                r.kind == TagKind.PARTIAL && r.ref != null ->
+                    TextButton(onClick = { a.startWrite(r.ref) }) { Text("המשך צריבה") }
+                r.kind == TagKind.WRITTEN && r.ref != null ->
+                    TextButton(onClick = { a.startAmsTest(r.ref) }) { Text("בדיקת עמידות ל-AMS") }
+                else -> TextButton(onClick = close) { Text("סגור") }
+            }
         },
-        dismissButton = { if (r.kind == TagKind.PARTIAL) TextButton(onClick = close) { Text("סגור") } },
+        dismissButton = {
+            if (r.kind == TagKind.PARTIAL || r.kind == TagKind.WRITTEN) TextButton(onClick = close) { Text("סגור") }
+        },
+    )
+}
+
+private const val AMS_VULNERABLE =
+    "המדבקה מקבלת כתיבה לבלוק 0. ה-AMS כותב לשם זבל אחרי שהוא קורא אותה, והיא מפסיקה לעבוד לגמרי. " +
+        "אל תכניס אותה ל-AMS. כנראה שכל המדבקות מאותה סדרה יתנהגו ככה: צריך מדבקות FUID " +
+        "או סדרה אחרת שעוברת את הבדיקה."
+private const val AMS_SAFE = "בדיקת AMS: המדבקה מסרבת לכתיבה לבלוק 0, אז ה-AMS לא יוכל להרוס אותה."
+private const val AMS_UNKNOWN = "בדיקת AMS לא הושלמה. אפשר לבדוק שוב מחלון הזיהוי (הצמד את המדבקה במסך הראשי)."
+
+@Composable
+private fun ProbeDialog(a: MainActivity, p: Probe) {
+    val close = { a.app.probe = null }
+    val (title, body) = when (p) {
+        is Probe.Armed -> "הצמד את המדבקה שוב" to "הרם את הטלפון והצמד אותו למדבקה כדי להריץ את הבדיקה. אל תזיז אותו בזמן הבדיקה."
+        is Probe.Running -> "בודק…" to "אל תזיז את הטלפון."
+        is Probe.Result -> when (p.ams) {
+            AmsSafety.SAFE -> "עמידה ל-AMS" to AMS_SAFE
+            AmsSafety.VULNERABLE -> "ה-AMS יהרוס אותה" to AMS_VULNERABLE
+            AmsSafety.UNKNOWN -> "לא הצלחתי לבדוק" to "אין גישה לסקטור 0 עם המפתחות של הדאמפ."
+        }
+    }
+    AlertDialog(
+        onDismissRequest = close,
+        icon = {
+            when {
+                p is Probe.Running -> CircularProgressIndicator(Modifier.size(32.dp))
+                p is Probe.Result && p.ams == AmsSafety.VULNERABLE ->
+                    Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error)
+                p is Probe.Result && p.ams == AmsSafety.SAFE ->
+                    Icon(Icons.Filled.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                else -> {}
+            }
+        },
+        title = { Text(title) },
+        text = {
+            Column {
+                Text("${p.ref.color.title} #${p.ref.n}")
+                Spacer(Modifier.height(8.dp))
+                Text(body)
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text(if (p is Probe.Result) "סגור" else "ביטול") } },
     )
 }

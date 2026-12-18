@@ -14,10 +14,16 @@ private fun keyB(d: ByteArray, s: Int) = d.copyOfRange(s * 64 + 58, s * 64 + 64)
 
 sealed interface Outcome {
     data class NeedRetap(val uid: String) : Outcome
-    data object Done : Outcome
+    data class Done(val ams: AmsSafety) : Outcome
     /** [retry]: tapping the same sticker again is expected to continue the job. */
     data class Error(val msg: String, val retry: Boolean) : Outcome
 }
+
+/**
+ * Bambu AMS units (Lite, 2 Pro, HT...) write junk to block 0 of any tag that passes their signature check.
+ * Genuine tags refuse that write; magic stickers that ignore their access bits accept it and go dead.
+ */
+enum class AmsSafety { SAFE, VULNERABLE, UNKNOWN }
 
 enum class TagKind { BLANK, WRITTEN, PARTIAL, LOCKED, NOT_CLASSIC, READ_ERROR }
 
@@ -128,7 +134,52 @@ object TagWriter {
             }
             progress(0.5f + (s + 1) / 32f)
         }
-        return Outcome.Done
+        val ams = try {
+            probe(io, d)
+        } catch (e: IOException) {
+            AmsSafety.UNKNOWN
+        }
+        return Outcome.Done(ams)
+    }
+
+    /**
+     * Repeats the AMS's block-0 write, but with the bytes block 0 already holds, so the sticker is unchanged
+     * whether or not the write goes through. Accepted with either sector-0 key = the AMS will kill it.
+     */
+    private fun probe(io: Io, d: ByteArray): AmsSafety {
+        val mfc = io.mfc
+        var authed = false
+        for (useA in listOf(true, false)) {
+            if (!io.auth(0, if (useA) keyA(d, 0) else keyB(d, 0), useA)) continue
+            authed = true
+            val cur = mfc.readBlock(0)
+            if (!cur.copyOfRange(0, 4).contentEquals(d.copyOfRange(0, 4))) return AmsSafety.UNKNOWN
+            try {
+                mfc.writeBlock(0, cur)
+                return AmsSafety.VULNERABLE
+            } catch (e: TagLostException) {
+                throw e
+            } catch (e: IOException) {
+                // Refused: the card halts after a NAK, so reconnect before trying the other key.
+                runCatching { mfc.close() }
+                mfc.connect()
+            }
+        }
+        return if (authed) AmsSafety.SAFE else AmsSafety.UNKNOWN
+    }
+
+    /** Stand-alone AMS test for a sticker already written with [dump]. Null = lost contact or wrong sticker. */
+    fun amsTest(tag: Tag, dump: ByteArray): AmsSafety? {
+        if (!tag.id.contentEquals(dump.copyOfRange(0, 4))) return null
+        val mfc = MifareClassic.get(tag) ?: return null
+        return try {
+            mfc.connect()
+            probe(Io(mfc), dump)
+        } catch (e: IOException) {
+            null
+        } finally {
+            runCatching { mfc.close() }
+        }
     }
 
     fun identify(tag: Tag, catalog: Catalog): Identified {
